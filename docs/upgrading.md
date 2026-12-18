@@ -2,10 +2,17 @@
 
 What changed in each release, and what, if anything, to change in your code when upgrading, newest first.
 
+- [4.2.0](#420)
 - [4.1.0](#410)
 - [4.0.0](#400)
 - [3.1.0](#310)
 - [3.0.0](#300)
+
+## 4.2.0
+Nothing needs changing when upgrading.
+
+- New: `Filesystem::copyDir()`, which copies a directory and everything in it, keeping its permissions exactly, and
+  never leaving a partial copy. See [Copying a directory](filesystem.md#copying-a-directory).
 
 ## 4.1.0
 

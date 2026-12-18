@@ -7,6 +7,7 @@ contents safely are explained in [Changing files safely](safe-file-changes.md).
 - [Listing a directory](#listing-a-directory)
 - [Creating directories](#creating-directories)
 - [Temporary files and directories](#temporary-files-and-directories)
+- [Copying a directory](#copying-a-directory)
 - [Deleting](#deleting)
 - [Replacing a directory](#replacing-a-directory)
 - [Sizes](#sizes)
@@ -137,6 +138,37 @@ $sharedPath = Filesystem::tmpFile(mode: "0640");
 
 The prefix can only have letters, digits, dots, dashes and underscores (and be up to 64 characters), so it can't put
 the file anywhere else. Anything else throws a `BadArgumentException`.
+
+## Copying a directory
+`copyDir()` copies a directory, and everything in it, to a path where nothing is yet. Nothing that's already there is
+ever replaced, not even an empty directory, and the directory it goes in must already exist.
+
+```php
+Filesystem::copyDir("/srv/site/uploads", "/backups/uploads-2026-12-18");
+```
+
+- **Nothing half-copied.** Everything is copied into a hidden, private (`0700`) temporary directory next to the
+  destination (`.tmp-copy-...`), then renamed into place. So a copy that fails, or is interrupted, never looks like a
+  finished one, and one that fails leaves nothing behind.
+- **Permissions are kept exactly**, whatever the umask, so a `0600` private key is still `0600`, and nobody else can
+  read a file while its permissions are being set, as the temporary directory is private.
+- **Owners aren't kept by default.** Like `cp --recursive`, the copies belong to whoever runs it, as only root can
+  give a file to another user. Pass `PreserveOwnershipEnum::YES` to keep every owner and group, or throw (leaving
+  nothing at the destination) if one can't be, or `PREFERRED` to keep what it can.
+- **Symlinks are copied as symlinks**, with the same targets, rather than followed, so nothing outside the directory is
+  copied. If the directory you give is itself a symlink, it throws a `BadArgumentException`, rather than guessing
+  whether you meant the link or the directory it points to.
+- **A destination inside the directory** (which would never finish) throws a `BadArgumentException`, and anything that
+  isn't a file, directory or symlink (e.g. a named pipe, which would make it wait forever) stops the copy.
+
+```php
+use Programster\CoreLibs\Enums\PreserveOwnershipEnum;
+
+// Running as root, so every file keeps its owner and group.
+Filesystem::copyDir("/home/alice/project", "/home/alice/project-copy", PreserveOwnershipEnum::YES);
+```
+
+To move a directory instead, see [Moving and renaming](moving-and-renaming.md).
 
 ## Deleting
 `deleteDir()` deletes a directory and everything in it. `emptyDir()` deletes everything in it, leaving the directory.

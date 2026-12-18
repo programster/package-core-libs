@@ -524,6 +524,101 @@ final class Filesystem
 
 
     /**
+     * Copy a directory and everything in it to $destination, which mustn't exist yet. Everything is copied into a
+     * private (0700) temporary directory next to $destination first, then renamed into place, so an interrupted or
+     * failed copy never looks like a finished one, and leaves nothing at $destination, and nobody else can read the
+     * files while their permissions are still being set.
+     *
+     * Each file and directory keeps its permissions exactly, whatever the umask (e.g. a 0600 private key stays 0600).
+     * Symlinks inside are copied as symlinks, with the same targets, rather than followed, so nothing outside
+     * $source is copied (a relative one leads to the same relative place from $destination). A file with several
+     * names (hard links) becomes a separate copy for each. Anything that isn't a file, directory or symlink, such as a
+     * named pipe or a socket, stops the copy. On Windows, which has no Unix permissions or owners, the copies are
+     * given the permissions of the directory they're copied into, and belong to whoever made them.
+     *
+     * @param string $source - the directory to copy.
+     *
+     * @param string $destination - the path the copy should have. The directory it goes in must already exist. A
+     * relative path is relative to the current working directory, as with PHP's own functions.
+     *
+     * @param PreserveOwnershipEnum $preserveOwnership - whether to give the copies the owner and group of what they
+     * were copied from. Defaults to NO, which, like "cp --recursive", lets them belong to whoever runs this, as only
+     * root can give a file to another user. YES throws if any owner or group can't be kept (and nothing is left at
+     * $destination), and PREFERRED keeps what it can.
+     *
+     * @return void
+     *
+     * @throws BadArgumentException - if $source is a symlink, or $destination is empty, or $source itself or inside it.
+     * @throws DirectoryDoesNotExistException - if there is no directory at $source, or $destination's parent.
+     * @throws FileAlreadyExistsException - if something already exists at $destination.
+     *
+     * @throws FilesystemException - if anything couldn't be copied, or with YES, couldn't keep its owner and group.
+     * Nothing is left at $destination if this happens.
+     */
+    public static function copyDir(
+        string $source,
+        string $destination,
+        PreserveOwnershipEnum $preserveOwnership = PreserveOwnershipEnum::NO
+    ): void
+    {
+        if ($destination === "")
+        {
+            throw new BadArgumentException("The destination to copy {$source} to can't be empty.");
+        }
+
+        if (is_link($source))
+        {
+            $help = "Pass the directory it points to, " . self::resolvePath($source) . ", to copy that";
+            throw new BadArgumentException("{$source} is a symlink, not a directory. {$help}.");
+        }
+
+        if (!is_dir($source))
+        {
+            throw new DirectoryDoesNotExistException("There is no directory to copy at {$source}.");
+        }
+
+        $absoluteDestination = self::isAbsolutePath($destination) ? $destination : getcwd() . "/" . $destination;
+        $parent = dirname($absoluteDestination);
+
+        if (!is_dir($parent))
+        {
+            throw new DirectoryDoesNotExistException("The directory to copy {$source} into, {$parent}, doesn't exist.");
+        }
+
+        if (file_exists($absoluteDestination) || is_link($absoluteDestination))
+        {
+            $problem = "Can't copy {$source} to {$destination}";
+            throw new FileAlreadyExistsException("{$problem}, as something is already there.");
+        }
+
+        if (self::isWithinDirectory($absoluteDestination, $source))
+        {
+            throw new BadArgumentException("Can't copy {$source} to {$destination}, which is inside it.");
+        }
+
+        $stagingDirectory = "{$parent}/" . self::randomName(".tmp-copy-");
+        self::mkdir($stagingDirectory, "0700", false, true);
+
+        try
+        {
+            $stagedCopy = "{$stagingDirectory}/copy";
+            self::copyEntry($source, $stagedCopy, $preserveOwnership);
+
+            if (!self::renameRetryingOnWindows($stagedCopy, $absoluteDestination, $warning))
+            {
+                $reason = $warning ?? "unknown error";
+                $problem = "Failed to move the copy of {$source} into place at {$destination}";
+                throw new FilesystemException("{$problem}: {$reason}");
+            }
+        }
+        finally
+        {
+            self::removeQuietly($stagingDirectory);
+        }
+    }
+
+
+    /**
      * Move (or rename) a directory and everything in it, updating the symlinks inside it so that
      * they keep pointing at the same things. This is a shortcut for Directory::move(), with the new
      * name taken from $destination, so see that for what is checked and how the symlinks are
@@ -5253,6 +5348,11 @@ final class Filesystem
             {
                 self::copyEntry("{$from}/{$entry}", "{$to}/{$entry}", $preserveOwnership);
             }
+        }
+        elseif (!is_file($from))
+        {
+            # E.g. a named pipe, which copy() would wait on forever, or a socket or device.
+            throw new FilesystemException("Can't copy {$from}, as it isn't a file, directory or symlink.");
         }
         else
         {

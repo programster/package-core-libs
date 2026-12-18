@@ -15,6 +15,7 @@ use Programster\CoreLibs\Exceptions\BadArgumentException;
 use Programster\CoreLibs\Exceptions\BadFilePermissionsException;
 use Programster\CoreLibs\Exceptions\DirectoryNotDeletableException;
 use Programster\CoreLibs\Exceptions\DirectoryDoesNotExistException;
+use Programster\CoreLibs\Exceptions\FileAlreadyExistsException;
 use Programster\CoreLibs\Exceptions\FileDoesNotExistException;
 use Programster\CoreLibs\Exceptions\FilesystemException;
 use Programster\CoreLibs\Exceptions\NoFileExtensionException;
@@ -3235,3 +3236,175 @@ $smoke->run("zipDir compression choices", function () use ($dir) {
         assert(!file_exists("{$dir}/unsupported.zip"));
     }
 });
+
+
+$smoke->run("copyDir", function () use ($dir) {
+    $base = "{$dir}/copy-dir";
+    Filesystem::mkdir("{$base}/source/sub/deep", recursive: true);
+    file_put_contents("{$base}/source/top.txt", "top");
+    file_put_contents("{$base}/source/sub/private.key", "secret");
+    file_put_contents("{$base}/source/sub/deep/empty.txt", "");
+    Filesystem::mkdir("{$base}/source/empty-dir");
+    chmod("{$base}/source/sub/private.key", 0600);
+    chmod("{$base}/source/sub", 0750);
+    chmod("{$base}/source/top.txt", 0664);
+
+    # The permissions are kept exactly, whatever the umask: a stricter one doesn't reduce them, and a looser one
+    # doesn't loosen the private key.
+    $originalUmask = umask(0077);
+
+    try
+    {
+        Filesystem::copyDir("{$base}/source", "{$base}/copy");
+    }
+    finally
+    {
+        umask($originalUmask);
+    }
+
+    assert(file_get_contents("{$base}/copy/top.txt") === "top");
+    assert(file_get_contents("{$base}/copy/sub/private.key") === "secret");
+    assert(file_get_contents("{$base}/copy/sub/deep/empty.txt") === "");
+    assert(is_dir("{$base}/copy/empty-dir"));
+    SmokeTest::assertPermissions("{$base}/copy/top.txt", 0664);
+    SmokeTest::assertPermissions("{$base}/copy/sub", 0750);
+    SmokeTest::assertPermissions("{$base}/copy/sub/private.key", 0600);
+
+    # The original is untouched, and no temporary directory is left behind.
+    assert(file_get_contents("{$base}/source/sub/private.key") === "secret");
+    assert(array_values(array_diff(scandir($base), [".", ".."])) === ["copy", "source"]);
+
+    # A relative destination is relative to the current working directory.
+    $originalDirectory = getcwd();
+    chdir($base);
+
+    try
+    {
+        Filesystem::copyDir("source", "relative-copy");
+    }
+    finally
+    {
+        chdir($originalDirectory);
+    }
+
+    assert(file_get_contents("{$base}/relative-copy/sub/private.key") === "secret");
+
+    # Something already at the destination is never replaced, even an empty directory.
+    Filesystem::mkdir("{$base}/existing");
+
+    $copyOverExisting = function () use ($base): void {
+        Filesystem::copyDir("{$base}/source", "{$base}/existing");
+    };
+
+    SmokeTest::expectException(FileAlreadyExistsException::class, $copyOverExisting, "already there");
+    assert(scandir("{$base}/existing") === [".", ".."]);
+
+    $copyOverFile = function () use ($base): void {
+        Filesystem::copyDir("{$base}/source/sub", "{$base}/source/top.txt");
+    };
+
+    SmokeTest::expectException(FileAlreadyExistsException::class, $copyOverFile, "already there");
+    assert(file_get_contents("{$base}/source/top.txt") === "top");
+
+    # Copying a directory into itself would never end.
+    $copyIntoItself = function () use ($base): void {
+        Filesystem::copyDir("{$base}/source", "{$base}/source/sub/inside");
+    };
+
+    SmokeTest::expectException(BadArgumentException::class, $copyIntoItself, "which is inside it");
+    assert(!file_exists("{$base}/source/sub/inside"));
+
+    $copyMissing = function () use ($base): void {
+        Filesystem::copyDir("{$base}/missing", "{$base}/copy-of-missing");
+    };
+
+    SmokeTest::expectException(DirectoryDoesNotExistException::class, $copyMissing, "no directory to copy");
+
+    $copyFile = function () use ($base): void {
+        Filesystem::copyDir("{$base}/source/top.txt", "{$base}/copy-of-file");
+    };
+
+    SmokeTest::expectException(DirectoryDoesNotExistException::class, $copyFile, "no directory to copy");
+
+    $copyIntoMissingParent = function () use ($base): void {
+        Filesystem::copyDir("{$base}/source", "{$base}/no-parent/copy");
+    };
+
+    SmokeTest::expectException(DirectoryDoesNotExistException::class, $copyIntoMissingParent, "doesn't exist");
+    assert(!file_exists("{$base}/no-parent"));
+
+    $copyToEmpty = function () use ($base): void {
+        Filesystem::copyDir("{$base}/source", "");
+    };
+
+    SmokeTest::expectException(BadArgumentException::class, $copyToEmpty, "can't be empty");
+
+    # A named pipe would make copy() wait forever, so it stops the copy, leaving nothing at the destination.
+    if (!function_exists("posix_mkfifo") || PHP_OS_FAMILY === "Windows")
+    {
+        SmokeTest::skip("copyDir() refusing a named pipe", "needs posix_mkfifo(), which Windows doesn't have");
+    }
+    else
+    {
+        Filesystem::mkdir("{$base}/with-pipe");
+        file_put_contents("{$base}/with-pipe/a.txt", "a");
+        posix_mkfifo("{$base}/with-pipe/pipe", 0600);
+
+        $copyPipe = function () use ($base): void {
+            Filesystem::copyDir("{$base}/with-pipe", "{$base}/pipe-copy");
+        };
+
+        SmokeTest::expectException(FilesystemException::class, $copyPipe, "isn't a file, directory or symlink");
+        assert(!file_exists("{$base}/pipe-copy"));
+        assert(count(glob("{$base}/.tmp-copy-*")) === 0, "the partial copy was left behind");
+    }
+
+    # Ownership: by default, the copy belongs to whoever made it. With YES, it keeps the original's.
+    Filesystem::mkdir("{$base}/owned");
+    file_put_contents("{$base}/owned/theirs.txt", "theirs");
+
+    if (SmokeTest::giveToOtherUser("{$base}/owned/theirs.txt", "copyDir() with PreserveOwnershipEnum::YES"))
+    {
+        Filesystem::copyDir("{$base}/owned", "{$base}/owned-copy");
+        clearstatcache();
+        assert(fileowner("{$base}/owned-copy/theirs.txt") === fileowner("{$base}/owned"));
+        Filesystem::copyDir("{$base}/owned", "{$base}/owned-kept", PreserveOwnershipEnum::YES);
+        SmokeTest::assertOwnedByOtherUser("{$base}/owned-kept/theirs.txt", "copyDir() with PreserveOwnershipEnum::YES");
+    }
+});
+
+
+$smoke->run("copyDir with symlinks", function () use ($dir) {
+    $base = "{$dir}/copy-dir-links";
+    Filesystem::mkdir("{$base}/source", recursive: true);
+    Filesystem::mkdir("{$base}/outside");
+    file_put_contents("{$base}/source/file.txt", "file");
+    file_put_contents("{$base}/outside/secret.txt", "outside");
+    SmokeTest::makeRelativeSymlink("file.txt", "{$base}/source/relative-link");
+    symlink("{$base}/outside", "{$base}/source/outside-link");
+
+    Filesystem::copyDir("{$base}/source", "{$base}/copy");
+
+    # Symlinks are copied as symlinks, rather than followed, so nothing outside the directory is copied.
+    assert(is_link("{$base}/copy/outside-link"));
+    SmokeTest::assertSamePath(readlink("{$base}/copy/outside-link"), "{$base}/outside");
+    assert(is_link("{$base}/copy/relative-link"));
+    assert(file_get_contents("{$base}/copy/relative-link") === "file");
+
+    # A symlink to a directory isn't copied, so it's clear whether the link or what it points to was meant.
+    symlink("{$base}/source", "{$base}/source-link");
+
+    $copyLink = function () use ($base): void {
+        Filesystem::copyDir("{$base}/source-link", "{$base}/link-copy");
+    };
+
+    SmokeTest::expectException(BadArgumentException::class, $copyLink, "is a symlink");
+    assert(!file_exists("{$base}/link-copy"));
+
+    # A destination inside the source through a symlink is still inside it.
+    $copyIntoItselfThroughLink = function () use ($base): void {
+        Filesystem::copyDir("{$base}/source", "{$base}/source-link/inside");
+    };
+
+    SmokeTest::expectException(BadArgumentException::class, $copyIntoItselfThroughLink, "which is inside it");
+}, needsSymlinks: true);
